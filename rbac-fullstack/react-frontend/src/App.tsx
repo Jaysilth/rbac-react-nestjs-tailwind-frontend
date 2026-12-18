@@ -279,7 +279,6 @@ type AdminTabKey =
   | 'directory'
   | 'grants'
   | 'roles'
-  | 'role-permissions'
   | 'permissions'
   | 'audit'
   | 'profile';
@@ -287,6 +286,112 @@ type AdminTabKey =
 type NonAdminTabKey = 'overview' | 'team' | 'grants' | 'roles-access' | 'profile';
 
 type ThemeMode = 'dark' | 'light';
+type CatalogViewMode = 'cards' | 'table';
+
+const CATALOG_PAGE_SIZE = 10;
+
+function paginateList<T>(items: T[], page: number, pageSize: number) {
+  const totalItems = items.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const startIndex = (safePage - 1) * pageSize;
+  const endIndex = Math.min(startIndex + pageSize, totalItems);
+  return {
+    items: items.slice(startIndex, endIndex),
+    page: safePage,
+    totalPages,
+    totalItems,
+    startIndex,
+    endIndex,
+  };
+}
+
+function ViewModeToggle({
+  value,
+  onChange,
+}: {
+  value: CatalogViewMode;
+  onChange: (next: CatalogViewMode) => void;
+}) {
+  return (
+    <div className="inline-flex rounded-full border border-border-hairline bg-subtle p-0.5 text-xs">
+      <button
+        type="button"
+        onClick={() => onChange('cards')}
+        className={cn(
+          'rounded-full px-3 py-1 font-medium transition',
+          value === 'cards'
+            ? 'bg-panel text-brand shadow-sm'
+            : 'text-ink-secondary hover:text-ink-primary',
+        )}
+      >
+        Cards
+      </button>
+      <button
+        type="button"
+        onClick={() => onChange('table')}
+        className={cn(
+          'rounded-full px-3 py-1 font-medium transition',
+          value === 'table'
+            ? 'bg-panel text-brand shadow-sm'
+            : 'text-ink-secondary hover:text-ink-primary',
+        )}
+      >
+        Table
+      </button>
+    </div>
+  );
+}
+
+function PaginationBar({
+  page,
+  totalPages,
+  totalItems,
+  startIndex,
+  endIndex,
+  onPageChange,
+}: {
+  page: number;
+  totalPages: number;
+  totalItems: number;
+  startIndex: number;
+  endIndex: number;
+  onPageChange: (page: number) => void;
+}) {
+  if (totalItems === 0) return null;
+
+  return (
+    <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border-hairline pt-3 text-xs text-ink-secondary">
+      <div>
+        Showing <span className="font-semibold text-ink-primary">{startIndex + 1}</span>–
+        <span className="font-semibold text-ink-primary">{endIndex}</span> of{' '}
+        <span className="font-semibold text-ink-primary">{totalItems}</span>
+      </div>
+
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={page <= 1}
+          onClick={() => onPageChange(page - 1)}
+          className="rounded-full border border-border-hairline bg-subtle px-3 py-1 font-medium text-ink-primary disabled:opacity-40"
+        >
+          Prev
+        </button>
+        <span className="font-mono text-[11px]">
+          {page} / {totalPages}
+        </span>
+        <button
+          type="button"
+          disabled={page >= totalPages}
+          onClick={() => onPageChange(page + 1)}
+          className="rounded-full border border-border-hairline bg-subtle px-3 py-1 font-medium text-ink-primary disabled:opacity-40"
+        >
+          Next
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -331,6 +436,16 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | UserStatus>('ALL');
 
+  // Catalog view, filter & pagination state (fixed 10 per page)
+  const [catalogViewMode, setCatalogViewMode] = useState<CatalogViewMode>('cards');
+  const [rolesSearch, setRolesSearch] = useState('');
+  const [rolesPage, setRolesPage] = useState(1);
+  const [permsSearch, setPermsSearch] = useState('');
+  const [permsRiskFilter, setPermsRiskFilter] = useState<'ALL' | 'SENSITIVE'>('ALL');
+  const [permsPage, setPermsPage] = useState(1);
+  const [rolePermSearch, setRolePermSearch] = useState('');
+  const [rolePermPage, setRolePermPage] = useState(1);
+
   // Self-profile display name editing
   const [profileDisplayName, setProfileDisplayName] = useState('');
   const [editingProfileName, setEditingProfileName] = useState(false);
@@ -342,7 +457,7 @@ export function App() {
     }
   }, [currentUser]);
 
-  // Direct Grants (day & date expiry) state
+  // Direct Grants state
   const [grantTargetUserId, setGrantTargetUserId] = useState<number | null>(null);
   const [grantPermCode, setGrantPermCode] = useState('users:read');
   const [grantPermanent, setGrantPermanent] = useState(false);
@@ -381,15 +496,72 @@ export function App() {
     message: string;
   } | null>(null);
 
-  // New user modal state
   const [showCreateUser, setShowCreateUser] = useState(false);
-
-  // Audit filter
   const [auditActorFilter, setAuditActorFilter] = useState('');
 
   const resolvePermMeta = useCallback(
     (code: string): PermissionMeta => customPermMetaMap[code] || getPermissionMeta(code),
     [customPermMetaMap],
+  );
+
+  const availablePermissionCodes = useMemo(() => {
+    if (permissions.length > 0) {
+      return permissions.map((p) => p.code);
+    }
+    const merged = new Set<string>([
+      ...Object.keys(PERMISSION_META),
+      ...Object.keys(customPermMetaMap),
+    ]);
+    return Array.from(merged);
+  }, [permissions, customPermMetaMap]);
+
+  const filteredRoles = useMemo(() => {
+    const q = rolesSearch.trim().toLowerCase();
+    if (!q) return roles;
+    return roles.filter(
+      (r) =>
+        r.name.toLowerCase().includes(q) ||
+        r.slug.toLowerCase().includes(q) ||
+        (r.description || '').toLowerCase().includes(q),
+    );
+  }, [roles, rolesSearch]);
+
+  const pagedRoles = useMemo(
+    () => paginateList(filteredRoles, rolesPage, CATALOG_PAGE_SIZE),
+    [filteredRoles, rolesPage],
+  );
+
+  const filteredPermissionCodes = useMemo(() => {
+    const q = permsSearch.trim().toLowerCase();
+    return availablePermissionCodes.filter((code) => {
+      const meta = resolvePermMeta(code);
+      if (permsRiskFilter === 'SENSITIVE' && !meta.highRisk) return false;
+      if (!q) return true;
+      return (
+        code.toLowerCase().includes(q) ||
+        meta.title.toLowerCase().includes(q) ||
+        meta.description.toLowerCase().includes(q)
+      );
+    });
+  }, [availablePermissionCodes, permsSearch, permsRiskFilter, resolvePermMeta]);
+
+  const pagedPermissionCodes = useMemo(
+    () => paginateList(filteredPermissionCodes, permsPage, CATALOG_PAGE_SIZE),
+    [filteredPermissionCodes, permsPage],
+  );
+
+  const filteredRolePermCodes = useMemo(() => {
+    const q = rolePermSearch.trim().toLowerCase();
+    if (!q) return availablePermissionCodes;
+    return availablePermissionCodes.filter((code) => {
+      const meta = resolvePermMeta(code);
+      return code.toLowerCase().includes(q) || meta.title.toLowerCase().includes(q);
+    });
+  }, [availablePermissionCodes, rolePermSearch, resolvePermMeta]);
+
+  const pagedRolePermCodes = useMemo(
+    () => paginateList(filteredRolePermCodes, rolePermPage, CATALOG_PAGE_SIZE),
+    [filteredRolePermCodes, rolePermPage],
   );
 
   const effectivePerms = useMemo(
@@ -510,17 +682,6 @@ export function App() {
     }
   }, [roles, selectedRoleSlugForPerms]);
 
-  const availablePermissionCodes = useMemo(() => {
-    if (permissions.length > 0) {
-      return permissions.map((p) => p.code);
-    }
-    const merged = new Set<string>([
-      ...Object.keys(PERMISSION_META),
-      ...Object.keys(customPermMetaMap),
-    ]);
-    return Array.from(merged);
-  }, [permissions, customPermMetaMap]);
-
   const filteredUsers = useMemo(
     () => filterUsersList(users, searchQuery, statusFilter),
     [users, searchQuery, statusFilter],
@@ -610,7 +771,7 @@ export function App() {
     }
   };
 
-    const handleUpdateUserStatus = async (target: UserResponse, nextStatus: UserStatus) => {
+  const handleUpdateUserStatus = async (target: UserResponse, nextStatus: UserStatus) => {
     if (!token || target.status === nextStatus) return;
     setSubmittingAction(true);
     try {
@@ -639,7 +800,6 @@ export function App() {
       setSubmittingAction(false);
     }
   };
-
 
   const handleDeleteUser = async (user: UserResponse) => {
     if (!token) return;
@@ -1115,7 +1275,13 @@ export function App() {
                 <div className="text-xs font-semibold text-ink-primary">
                   {resolvePermMeta(g.permissionCode).title}
                 </div>
-                <CountdownBadge expiresAt={g.expiresAt} onExpired={refreshAll} />
+                {profileUser.status === 'ACTIVE' ? (
+                  <CountdownBadge expiresAt={g.expiresAt} onExpired={refreshAll} />
+                ) : (
+                  <span className="rounded-full border border-border-hairline bg-panel px-2.5 py-0.5 text-[10px] font-medium text-ink-secondary">
+                    {profileUser.status === 'SUSPENDED' ? 'Suspended' : 'Deactivated'}
+                  </span>
+                )}
               </div>
             ))
           )}
@@ -1124,9 +1290,6 @@ export function App() {
     </div>
   );
 
-  // ============================================================================
-  // LOGIN VIEW
-  // ============================================================================
   if (!token) {
     return (
       <Tooltip.Provider>
@@ -1246,9 +1409,6 @@ export function App() {
     );
   }
 
-  // ============================================================================
-  // NON-ADMIN WORKSPACE VIEW
-  // ============================================================================
   if (!isAdmin && currentUser) {
     const canViewUsers = effectivePerms.has('users:read');
     const canCreateUsers = effectivePerms.has('users:create');
@@ -1472,9 +1632,9 @@ export function App() {
                     </div>
                   </div>
 
-                  <div className="overflow-hidden rounded-2xl border border-border-hairline bg-panel">
+                  <div className="max-h-[520px] overflow-auto rounded-2xl border border-border-hairline bg-panel">
                     <table className="w-full text-left text-sm">
-                      <thead className="border-b border-border-hairline bg-subtle text-[11px] font-semibold uppercase tracking-wider text-ink-secondary">
+                      <thead className="sticky top-0 z-10 border-b border-border-hairline bg-panel text-[11px] font-semibold uppercase tracking-wider text-ink-secondary">
                         <tr>
                           <th className="px-4 py-3">Member</th>
                           <th className="px-4 py-3">Status</th>
@@ -1532,7 +1692,7 @@ export function App() {
 
               {activeNonAdminTab === 'grants' && canManageGrants && (
                 <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-                  <div className="rounded-2xl border border-border-hairline bg-panel p-6 lg:col-span-5">
+                  <div className="rounded-2xl border border-border-hairline bg-panel p-6 lg:sticky lg:top-20 lg:col-span-5 lg:self-start">
                     <h2 className="text-base font-bold">Grant Direct Permission</h2>
                     <p className="mt-1 text-xs text-ink-secondary">
                       Select an account, choose a permission, and set expiration.
@@ -1606,7 +1766,7 @@ export function App() {
 
                   <div className="rounded-2xl border border-border-hairline bg-panel p-6 lg:col-span-7">
                     <h2 className="text-base font-bold">Active Direct Grants</h2>
-                    <div className="mt-4 space-y-3">
+                    <div className="mt-4 max-h-[520px] space-y-3 overflow-y-auto pr-1">
                       {users.flatMap((u) =>
                         u.activeDirectGrants.map((g) => ({ user: u, grant: g })),
                       ).length === 0 ? (
@@ -1629,7 +1789,13 @@ export function App() {
                                 </div>
                               </div>
                               <div className="flex items-center gap-2">
-                                <CountdownBadge expiresAt={g.expiresAt} onExpired={refreshAll} />
+                                {u.status === 'ACTIVE' ? (
+                                  <CountdownBadge expiresAt={g.expiresAt} onExpired={refreshAll} />
+                                ) : (
+                                  <span className="rounded-full border border-border-hairline bg-panel px-2.5 py-0.5 text-[10px] font-medium text-ink-secondary">
+                                    {u.status === 'SUSPENDED' ? 'Suspended' : 'Deactivated'}
+                                  </span>
+                                )}
                                 <button
                                   type="button"
                                   disabled={submittingAction}
@@ -1781,18 +1947,10 @@ export function App() {
     );
   }
 
-  // ============================================================================
-  // ADMIN RBAC CONSOLE
-  // ============================================================================
   const adminNavItems: Array<{ key: AdminTabKey; label: string; icon: React.ReactNode }> = [
     { key: 'directory', label: 'Directory', icon: <Users className="h-4 w-4" /> },
     { key: 'grants', label: 'Direct Grants', icon: <CalendarDays className="h-4 w-4" /> },
     { key: 'roles', label: 'Roles', icon: <KeyRound className="h-4 w-4" /> },
-    {
-      key: 'role-permissions',
-      label: 'Role Permissions',
-      icon: <ShieldCheck className="h-4 w-4" />,
-    },
     { key: 'permissions', label: 'Permissions', icon: <Shield className="h-4 w-4" /> },
     { key: 'audit', label: 'Audit Trail', icon: <Activity className="h-4 w-4" /> },
     { key: 'profile', label: 'Account Profile', icon: <UserCheck className="h-4 w-4" /> },
@@ -1887,8 +2045,7 @@ export function App() {
               <h1 className="text-lg font-bold">
                 {adminTab === 'directory' && 'Directory Accounts'}
                 {adminTab === 'grants' && 'Direct Permission Grants (Day & Date Expiry)'}
-                {adminTab === 'roles' && 'Roles & Custom Role Builder'}
-                {adminTab === 'role-permissions' && 'Role Permissions Assignment'}
+                {adminTab === 'roles' && 'Roles & Permissions Matrix'}
                 {adminTab === 'permissions' && 'Permissions Catalog & Creation'}
                 {adminTab === 'audit' && 'Audit Trail & Rollback'}
                 {adminTab === 'profile' && 'Account Profile'}
@@ -2061,13 +2218,15 @@ export function App() {
                                       >
                                         {renderPermissionPill(g.permissionCode, true)}
                                         {u.status === 'ACTIVE' ? (
-                                      <CountdownBadge expiresAt={g.expiresAt} onExpired={refreshAll} />
+                                          <CountdownBadge
+                                            expiresAt={g.expiresAt}
+                                            onExpired={refreshAll}
+                                          />
                                         ) : (
-                                           <span className="rounded-full border border-border-hairline bg-subtle px-2 py-0.5 text-[10px] font-medium text-ink-secondary">
-                                           {u.status === 'SUSPENDED' ? 'Suspended' : 'Deactivated'}
-                                           </span>
-                                            )}
-
+                                          <span className="rounded-full border border-border-hairline bg-subtle px-2 py-0.5 text-[10px] font-medium text-ink-secondary">
+                                            {u.status === 'SUSPENDED' ? 'Suspended' : 'Deactivated'}
+                                          </span>
+                                        )}
                                         {effectivePerms.has('roles:assign') && (
                                           <button
                                             type="button"
@@ -2177,7 +2336,7 @@ export function App() {
 
             {adminTab === 'grants' && (
               <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-                <div className="rounded-2xl border border-border-hairline bg-panel p-6 lg:col-span-5">
+                <div className="rounded-2xl border border-border-hairline bg-panel p-6 lg:sticky lg:top-20 lg:col-span-5 lg:self-start">
                   <h2 className="text-base font-bold">Grant Direct Permission</h2>
                   <div className="mt-4 space-y-4 text-xs">
                     <div>
@@ -2252,7 +2411,7 @@ export function App() {
 
                 <div className="rounded-2xl border border-border-hairline bg-panel p-6 lg:col-span-7">
                   <h2 className="text-base font-bold">Active Direct Grants Across Accounts</h2>
-                  <div className="mt-4 space-y-3">
+                  <div className="mt-4 max-h-[520px] space-y-3 overflow-y-auto pr-1">
                     {users.flatMap((u) =>
                       u.activeDirectGrants.map((g) => (
                         <div
@@ -2268,7 +2427,13 @@ export function App() {
                             </div>
                           </div>
                           <div className="flex items-center gap-2">
-                            <CountdownBadge expiresAt={g.expiresAt} onExpired={refreshAll} />
+                            {u.status === 'ACTIVE' ? (
+                              <CountdownBadge expiresAt={g.expiresAt} onExpired={refreshAll} />
+                            ) : (
+                              <span className="rounded-full border border-border-hairline bg-panel px-2.5 py-0.5 text-[10px] font-medium text-ink-secondary">
+                                {u.status === 'SUSPENDED' ? 'Suspended' : 'Deactivated'}
+                              </span>
+                            )}
                             <button
                               type="button"
                               disabled={submittingAction}
@@ -2287,194 +2452,468 @@ export function App() {
             )}
 
             {adminTab === 'roles' && (
-              <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+              <div className="space-y-6">
                 <form
                   onSubmit={handleCreateCustomRole}
-                  className="space-y-4 rounded-2xl border border-border-hairline bg-panel p-6 lg:col-span-5"
+                  className="rounded-2xl border border-border-hairline bg-panel p-6"
                 >
-                  <h2 className="text-base font-bold">Create Custom Role</h2>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Role Name"
-                    value={newRoleName}
-                    onChange={(e) => setNewRoleName(e.target.value)}
-                    className="w-full rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 text-sm"
-                  />
-                  <input
-                    type="text"
-                    placeholder="Role Slug (optional)"
-                    value={newRoleSlug}
-                    onChange={(e) => setNewRoleSlug(e.target.value)}
-                    className="w-full rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 font-mono text-xs"
-                  />
-                  <input
-                    type="text"
-                    placeholder="Description"
-                    value={newRoleDescription}
-                    onChange={(e) => setNewRoleDescription(e.target.value)}
-                    className="w-full rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 text-xs"
-                  />
-                  <select
-                    value={newRoleParentSlug}
-                    onChange={(e) => setNewRoleParentSlug(e.target.value)}
-                    className="w-full rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 text-xs"
-                  >
-                    <option value="">No parent role</option>
-                    {roles.map((r) => (
-                      <option key={r.slug} value={r.slug}>
-                        {r.name} ({r.slug})
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="submit"
-                    disabled={submittingAction}
-                    className="w-full rounded-full bg-brand px-4 py-2.5 text-xs font-semibold text-white"
-                  >
-                    Create Role
-                  </button>
-                </form>
-
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:col-span-7">
-                  {roles.map((role) => (
-                    <div
-                      key={role.id}
-                      className="rounded-2xl border border-border-hairline bg-panel p-5"
+                  <div className="mb-4">
+                    <h2 className="text-base font-bold">Create Custom Role</h2>
+                    <p className="text-xs text-ink-secondary">
+                      Define a new role, optional slug, parent inheritance, and summary.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-5">
+                    <input
+                      type="text"
+                      required
+                      placeholder="Role Name"
+                      value={newRoleName}
+                      onChange={(e) => setNewRoleName(e.target.value)}
+                      className="rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 text-sm"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Role Slug (optional)"
+                      value={newRoleSlug}
+                      onChange={(e) => setNewRoleSlug(e.target.value)}
+                      className="rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 font-mono text-xs"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Description"
+                      value={newRoleDescription}
+                      onChange={(e) => setNewRoleDescription(e.target.value)}
+                      className="rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 text-xs"
+                    />
+                    <select
+                      value={newRoleParentSlug}
+                      onChange={(e) => setNewRoleParentSlug(e.target.value)}
+                      className="rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 text-xs"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <h3 className="font-bold">{role.name}</h3>
-                        <span className="rounded-full bg-brand-soft px-2.5 py-0.5 font-mono text-xs text-brand">
-                          {role.slug}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs text-ink-secondary">{role.description}</p>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {adminTab === 'role-permissions' && (
-              <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-                <div className="space-y-2 rounded-2xl border border-border-hairline bg-panel p-5 lg:col-span-4">
-                  {roles.map((r) => (
+                      <option value="">No parent role</option>
+                      {roles.map((r) => (
+                        <option key={r.slug} value={r.slug}>
+                          {r.name} ({r.slug})
+                        </option>
+                      ))}
+                    </select>
                     <button
-                      key={r.slug}
-                      type="button"
-                      onClick={() => setSelectedRoleSlugForPerms(r.slug)}
-                      className={cn(
-                        'flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-left text-xs',
-                        r.slug === selectedRoleSlugForPerms
-                          ? 'border-brand bg-brand-soft font-semibold text-brand'
-                          : 'border-border-hairline bg-subtle',
-                      )}
-                    >
-                      <span>{r.name}</span>
-                      <span className="font-mono">{r.effectivePermissions.length}</span>
-                    </button>
-                  ))}
-                </div>
-                <div className="rounded-2xl border border-border-hairline bg-panel p-6 lg:col-span-8">
-                  <div className="flex items-center justify-between border-b border-border-hairline pb-4">
-                    <h2 className="text-base font-bold">
-                      {activeRoleForPerms?.name ?? 'Role'} Permissions
-                    </h2>
-                    <button
-                      type="button"
+                      type="submit"
                       disabled={submittingAction}
-                      onClick={handleSaveRolePermissions}
-                      className="inline-flex items-center gap-1.5 rounded-full bg-brand px-4 py-2 text-xs font-semibold text-white"
+                      className="rounded-full bg-brand px-4 py-2.5 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
                     >
-                      <CheckCircle2 className="h-4 w-4" />
-                      Save Role Permissions
+                      Create Role
                     </button>
                   </div>
-                  <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    {availablePermissionCodes.map((code) => (
-                      <label
-                        key={code}
-                        className="flex cursor-pointer items-center justify-between rounded-xl border border-border-hairline bg-subtle p-3.5 text-xs"
+                </form>
+
+                <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+                  <div className="rounded-2xl border border-border-hairline bg-panel p-5 lg:col-span-5">
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                      <input
+                        type="text"
+                        placeholder="Search roles..."
+                        value={rolesSearch}
+                        onChange={(e) => {
+                          setRolesSearch(e.target.value);
+                          setRolesPage(1);
+                        }}
+                        className="rounded-full border border-border-hairline bg-subtle px-3.5 py-1.5 text-xs"
+                      />
+                      <ViewModeToggle
+                        value={catalogViewMode}
+                        onChange={(mode) => {
+                          setCatalogViewMode(mode);
+                          setRolesPage(1);
+                          setRolePermPage(1);
+                        }}
+                      />
+                    </div>
+
+                    {catalogViewMode === 'cards' ? (
+                      <div className="max-h-[480px] space-y-3 overflow-auto rounded-xl border border-border-hairline p-3">
+                        {pagedRoles.items.map((role) => {
+                          const isSelected = role.slug === selectedRoleSlugForPerms;
+                          return (
+                            <button
+                              key={role.id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedRoleSlugForPerms(role.slug);
+                                setRolePermPage(1);
+                              }}
+                              className={cn(
+                                'w-full rounded-2xl border p-4 text-left transition-all duration-200 ease-out hover:-translate-y-0.5 hover:shadow-md',
+                                isSelected
+                                  ? 'border-brand bg-brand-soft/80 shadow-sm'
+                                  : 'border-border-hairline bg-subtle/50 hover:border-brand/50 hover:bg-panel',
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <h3 className="font-bold text-ink-primary">{role.name}</h3>
+                                <span className="rounded-full bg-panel px-2.5 py-0.5 font-mono text-[11px] text-brand">
+                                  {role.effectivePermissions.length} perms
+                                </span>
+                              </div>
+                              <div className="mt-1 font-mono text-[11px] text-ink-secondary">
+                                {role.slug}
+                              </div>
+                              <p className="mt-1.5 text-xs text-ink-secondary">
+                                {role.description}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="max-h-[480px] overflow-auto rounded-xl border border-border-hairline">
+                        <table className="w-full text-left text-xs">
+                          <thead className="sticky top-0 z-10 border-b border-border-hairline bg-panel text-[11px] uppercase text-ink-secondary">
+                            <tr>
+                              <th className="px-3.5 py-2.5">Role</th>
+                              <th className="px-3.5 py-2.5 text-center">Perms</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border-hairline">
+                            {pagedRoles.items.map((role) => {
+                              const isSelected = role.slug === selectedRoleSlugForPerms;
+                              return (
+                                <tr
+                                  key={role.id}
+                                  onClick={() => {
+                                    setSelectedRoleSlugForPerms(role.slug);
+                                    setRolePermPage(1);
+                                  }}
+                                  className={cn(
+                                    'cursor-pointer transition',
+                                    isSelected ? 'bg-brand-soft/75' : 'hover:bg-subtle/60',
+                                  )}
+                                >
+                                  <td className="px-3.5 py-2.5">
+                                    <div className="font-semibold text-ink-primary">{role.name}</div>
+                                    <div className="font-mono text-[11px] text-brand">
+                                      {role.slug}
+                                    </div>
+                                  </td>
+                                  <td className="px-3.5 py-2.5 text-center font-mono">
+                                    {role.effectivePermissions.length}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
+                    <PaginationBar {...pagedRoles} onPageChange={setRolesPage} />
+                  </div>
+
+                  <div className="rounded-2xl border border-border-hairline bg-panel p-6 lg:col-span-7">
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-hairline pb-4">
+                      <div>
+                        <h2 className="text-base font-bold">
+                          {activeRoleForPerms?.name ?? 'Role'} Permissions
+                        </h2>
+                        <p className="text-xs text-ink-secondary">
+                          {roleDraftPerms.length} selected for{' '}
+                          <span className="font-mono text-brand">
+                            {activeRoleForPerms?.slug ?? 'role'}
+                          </span>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={submittingAction || !activeRoleForPerms}
+                        onClick={handleSaveRolePermissions}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-brand px-4 py-2 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
                       >
-                        <span>{resolvePermMeta(code).title}</span>
-                        <input
-                          type="checkbox"
-                          checked={roleDraftPerms.includes(code)}
-                          onChange={(e) =>
+                        <CheckCircle2 className="h-4 w-4" />
+                        Save Role Permissions
+                      </button>
+                    </div>
+
+                    <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+                      <input
+                        type="text"
+                        placeholder="Filter permissions..."
+                        value={rolePermSearch}
+                        onChange={(e) => {
+                          setRolePermSearch(e.target.value);
+                          setRolePermPage(1);
+                        }}
+                        className="rounded-full border border-border-hairline bg-subtle px-3.5 py-1.5 text-xs"
+                      />
+                      <div className="flex items-center gap-2 text-xs">
+                        <button
+                          type="button"
+                          onClick={() =>
                             setRoleDraftPerms((prev) =>
-                              e.target.checked
-                                ? [...prev, code]
-                                : prev.filter((item) => item !== code),
+                              Array.from(new Set([...prev, ...filteredRolePermCodes])),
                             )
                           }
-                          className="h-4 w-4 accent-brand"
-                        />
-                      </label>
-                    ))}
+                          className="rounded-full border border-border-hairline bg-subtle px-3 py-1 hover:border-brand"
+                        >
+                          Select filtered ({filteredRolePermCodes.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const removeSet = new Set(filteredRolePermCodes);
+                            setRoleDraftPerms((prev) => prev.filter((c) => !removeSet.has(c)));
+                          }}
+                          className="rounded-full border border-border-hairline bg-subtle px-3 py-1 hover:border-brand"
+                        >
+                          Clear filtered
+                        </button>
+                      </div>
+                    </div>
+
+                    {catalogViewMode === 'cards' ? (
+                      <div className="mt-4 max-h-[460px] overflow-y-auto overflow-x-hidden rounded-xl border border-border-hairline p-3 overscroll-contain">
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                          {pagedRolePermCodes.items.map((code) => {
+                            const checked = roleDraftPerms.includes(code);
+                            const meta = resolvePermMeta(code);
+                            return (
+                              <label
+                                key={code}
+                                className={cn(
+                                  'flex cursor-pointer items-center justify-between rounded-xl border p-3.5 text-xs transition-all duration-150 ease-out hover:-translate-y-0.5 hover:shadow-md',
+                                  checked
+                                    ? 'border-brand/60 bg-brand-soft/60'
+                                    : 'border-border-hairline bg-subtle hover:border-brand/50 hover:bg-panel',
+                                )}
+                              >
+                                <div className="min-w-0 pr-2">
+                                  <div className="truncate font-semibold text-ink-primary">
+                                    {meta.title}
+                                  </div>
+                                  <div className="truncate font-mono text-[10px] text-ink-secondary">
+                                    {code}
+                                  </div>
+                                </div>
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) =>
+                                    setRoleDraftPerms((prev) =>
+                                      e.target.checked
+                                        ? [...prev, code]
+                                        : prev.filter((item) => item !== code),
+                                    )
+                                  }
+                                  className="h-4 w-4 accent-brand"
+                                />
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="mt-4 max-h-[460px] overflow-y-auto overflow-x-auto rounded-xl border border-border-hairline overscroll-contain">
+                        <table className="w-full text-left text-xs">
+                          <thead className="sticky top-0 z-10 border-b border-border-hairline bg-panel text-[11px] uppercase text-ink-secondary">
+                            <tr>
+                              <th className="w-20 px-4 py-2.5">Assigned</th>
+                              <th className="px-4 py-2.5">Permission</th>
+                              <th className="w-40 px-4 py-2.5">Code</th>
+                              <th className="w-24 px-4 py-2.5">Severity</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border-hairline">
+                            {pagedRolePermCodes.items.map((code) => {
+                              const meta = resolvePermMeta(code);
+                              const checked = roleDraftPerms.includes(code);
+                              return (
+                                <tr
+                                  key={code}
+                                  onClick={() =>
+                                    setRoleDraftPerms((prev) =>
+                                      checked
+                                        ? prev.filter((item) => item !== code)
+                                        : [...prev, code],
+                                    )
+                                  }
+                                  className="cursor-pointer hover:bg-subtle/60"
+                                >
+                                  <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={(e) =>
+                                        setRoleDraftPerms((prev) =>
+                                          e.target.checked
+                                            ? [...prev, code]
+                                            : prev.filter((item) => item !== code),
+                                        )
+                                      }
+                                      className="h-4 w-4 accent-brand"
+                                    />
+                                  </td>
+                                  <td className="px-4 py-3 font-semibold">{meta.title}</td>
+                                  <td className="px-4 py-3 font-mono text-ink-secondary">{code}</td>
+                                  <td className="px-4 py-3">
+                                    {meta.highRisk ? 'Sensitive' : 'Standard'}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
+                    <PaginationBar {...pagedRolePermCodes} onPageChange={setRolePermPage} />
                   </div>
                 </div>
               </div>
             )}
 
             {adminTab === 'permissions' && (
-              <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+              <div className="space-y-6">
                 <form
                   onSubmit={handleCreateCustomPermission}
-                  className="space-y-4 rounded-2xl border border-border-hairline bg-panel p-6 lg:col-span-5"
+                  className="rounded-2xl border border-border-hairline bg-panel p-6"
                 >
-                  <h2 className="text-base font-bold">Create New Permission</h2>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Permission Name"
-                    value={newPermName}
-                    onChange={(e) => setNewPermName(e.target.value)}
-                    className="w-full rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 text-sm"
-                  />
-                  <input
-                    type="text"
-                    placeholder="Permission Key (optional)"
-                    value={newPermCode}
-                    onChange={(e) => setNewPermCode(e.target.value)}
-                    className="w-full rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 font-mono text-xs"
-                  />
-                  <input
-                    type="text"
-                    placeholder="Description"
-                    value={newPermDescription}
-                    onChange={(e) => setNewPermDescription(e.target.value)}
-                    className="w-full rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 text-xs"
-                  />
-                  <label className="flex items-center justify-between rounded-xl border border-border-hairline bg-subtle px-3.5 py-2.5 text-xs">
-                    <span>Mark as High-Severity</span>
+                  <div className="mb-4">
+                    <h2 className="text-base font-bold">Create New Permission</h2>
+                    <p className="text-xs text-ink-secondary">
+                      Define a permission name, optional key, summary, and sensitivity flag.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-5">
                     <input
-                      type="checkbox"
-                      checked={newPermHighRisk}
-                      onChange={(e) => setNewPermHighRisk(e.target.checked)}
-                      className="h-4 w-4 accent-brand"
+                      type="text"
+                      required
+                      placeholder="Permission Name"
+                      value={newPermName}
+                      onChange={(e) => setNewPermName(e.target.value)}
+                      className="rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 text-sm"
                     />
-                  </label>
-                  <button
-                    type="submit"
-                    disabled={submittingAction}
-                    className="w-full rounded-full bg-brand px-4 py-2.5 text-xs font-semibold text-white"
-                  >
-                    Create Permission
-                  </button>
+                    <input
+                      type="text"
+                      placeholder="Permission Key (optional)"
+                      value={newPermCode}
+                      onChange={(e) => setNewPermCode(e.target.value)}
+                      className="rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 font-mono text-xs"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Description"
+                      value={newPermDescription}
+                      onChange={(e) => setNewPermDescription(e.target.value)}
+                      className="rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 text-xs"
+                    />
+                    <label className="flex items-center justify-between rounded-xl border border-border-hairline bg-subtle px-3.5 py-2 text-xs">
+                      <span>High-Severity</span>
+                      <input
+                        type="checkbox"
+                        checked={newPermHighRisk}
+                        onChange={(e) => setNewPermHighRisk(e.target.checked)}
+                        className="h-4 w-4 accent-brand"
+                      />
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={submittingAction}
+                      className="rounded-full bg-brand px-4 py-2.5 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                    >
+                      Create Permission
+                    </button>
+                  </div>
                 </form>
 
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:col-span-7">
-                  {availablePermissionCodes.map((code) => (
-                    <div
-                      key={code}
-                      className="rounded-2xl border border-border-hairline bg-panel p-4"
-                    >
-                      <div className="text-sm font-bold">{resolvePermMeta(code).title}</div>
-                      <p className="mt-1 text-xs text-ink-secondary">
-                        {resolvePermMeta(code).description}
-                      </p>
+                <div className="rounded-2xl border border-border-hairline bg-panel p-5">
+                  <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        placeholder="Search permissions..."
+                        value={permsSearch}
+                        onChange={(e) => {
+                          setPermsSearch(e.target.value);
+                          setPermsPage(1);
+                        }}
+                        className="rounded-full border border-border-hairline bg-subtle px-3.5 py-1.5 text-xs"
+                      />
+                      <select
+                        value={permsRiskFilter}
+                        onChange={(e) => {
+                          setPermsRiskFilter(e.target.value as 'ALL' | 'SENSITIVE');
+                          setPermsPage(1);
+                        }}
+                        className="rounded-full border border-border-hairline bg-subtle px-3 py-1.5 text-xs"
+                      >
+                        <option value="ALL">All severities</option>
+                        <option value="SENSITIVE">Sensitive only</option>
+                      </select>
                     </div>
-                  ))}
+                    <ViewModeToggle
+                      value={catalogViewMode}
+                      onChange={(mode) => {
+                        setCatalogViewMode(mode);
+                        setPermsPage(1);
+                      }}
+                    />
+                  </div>
+
+                  {catalogViewMode === 'cards' ? (
+                    <div className="max-h-[460px] overflow-auto rounded-xl border border-border-hairline p-3">
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                        {pagedPermissionCodes.items.map((code) => {
+                          const meta = resolvePermMeta(code);
+                          return (
+                            <div
+                              key={code}
+                              className="rounded-2xl border border-border-hairline bg-subtle/50 p-4 transition-all duration-200 ease-out hover:-translate-y-1 hover:scale-[1.015] hover:border-brand/50 hover:bg-panel hover:shadow-lg hover:shadow-brand/10"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <h3 className="font-bold">{meta.title}</h3>
+                                <span className="rounded-full bg-brand-soft px-2.5 py-0.5 font-mono text-xs text-brand">
+                                  {code}
+                                </span>
+                              </div>
+                              <p className="mt-1 text-xs text-ink-secondary">{meta.description}</p>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="max-h-[460px] overflow-auto rounded-xl border border-border-hairline">
+                      <table className="w-full text-left text-xs">
+                        <thead className="sticky top-0 z-10 border-b border-border-hairline bg-panel text-[11px] uppercase text-ink-secondary">
+                          <tr>
+                            <th className="w-48 px-4 py-2.5">Permission</th>
+                            <th className="w-44 px-4 py-2.5">Code</th>
+                            <th className="w-28 px-4 py-2.5 text-center">Severity</th>
+                            <th className="px-4 py-2.5">Description</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border-hairline">
+                          {pagedPermissionCodes.items.map((code) => {
+                            const meta = resolvePermMeta(code);
+                            return (
+                              <tr key={code} className="hover:bg-subtle/60">
+                                <td className="px-4 py-2.5 font-semibold">{meta.title}</td>
+                                <td className="px-4 py-2.5 font-mono text-brand">{code}</td>
+                                <td className="px-4 py-2.5 text-center">
+                                  {meta.highRisk ? 'Sensitive' : 'Standard'}
+                                </td>
+                                <td className="px-4 py-2.5 text-ink-secondary">
+                                  {meta.description}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  <PaginationBar {...pagedPermissionCodes} onPageChange={setPermsPage} />
                 </div>
               </div>
             )}
@@ -2511,9 +2950,9 @@ export function App() {
                   )}
                 </div>
 
-                <div className="overflow-hidden rounded-2xl border border-border-hairline bg-panel">
+                <div className="max-h-[520px] overflow-auto rounded-2xl border border-border-hairline bg-panel">
                   <table className="w-full text-left text-xs">
-                    <thead className="border-b border-border-hairline bg-subtle text-[11px] uppercase text-ink-secondary">
+                    <thead className="sticky top-0 z-10 border-b border-border-hairline bg-panel text-[11px] uppercase text-ink-secondary">
                       <tr>
                         <th className="px-4 py-3">ID</th>
                         <th className="px-4 py-3">When</th>
